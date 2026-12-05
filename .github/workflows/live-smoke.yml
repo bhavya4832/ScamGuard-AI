@@ -1,0 +1,143 @@
+name: Live site smoke test
+
+# Checks the deployed site end to end: the frontend loads, the backend answers
+# through the frontend's /backend-api proxy, the sign-in captcha loads, a scan
+# returns a verdict with its TrustLens report, and the Copilot gives a real AI
+# answer. Runs every morning after the 06:02 IST backend restart, and on demand.
+on:
+  schedule:
+    - cron: "50 0 * * *"   # 06:20 IST
+  workflow_dispatch: {}
+
+jobs:
+  smoke:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Check the live site
+        run: |
+          python3 - <<'PY'
+          import json, sys, time, urllib.request
+
+          SITE = "https://scamguard-frontend-r6t7.onrender.com"
+          API = SITE + "/backend-api/api/v1"
+          failed = []
+
+          def req(url, body=None, timeout=120):
+              data = None if body is None else json.dumps(body).encode()
+              r = urllib.request.Request(url, data=data, headers={"Content-Type": "application/json"} if data else {})
+              with urllib.request.urlopen(r, timeout=timeout) as resp:
+                  return resp.status, resp.read().decode("utf-8", "replace")
+
+          def step(name, fn, tries=6):
+              for i in range(tries):
+                  try:
+                      msg = fn()
+                      print(f"::notice title={name}::{msg}")
+                      return
+                  except Exception as e:  # noqa: BLE001
+                      last = e
+                      time.sleep(20)
+              failed.append(name)
+              print(f"::error title={name}::{type(last).__name__}: {str(last)[:300]}")
+
+          def frontend():
+              s, body = req(SITE + "/")
+              assert s == 200 and "ScamGuard" in body, f"HTTP {s}"
+              return "frontend loads"
+
+          def captcha():
+              s, body = req(API + "/auth/captcha")
+              q = json.loads(body)["question"]
+              return f"captcha loads ({q})"
+
+          def scan():
+              text = "Dear customer your SBI account will be blocked today. Share the OTP sent to your phone at http://sbi-kyc.xyz"
+              s, body = req(API + "/public/quick-check", {"text": text})
+              d = json.loads(body)
+              tl = d["metadata"]["trustlens"]
+              stages = [j["name"] for j in tl["journey"] if j["detected"]]
+              return f"verdict {d['verdict']} at {d['threat_score']:.2f}; TrustLens stages: {', '.join(stages)}"
+
+          def copilot():
+              s, body = req(API + "/copilot/chat", {"message": "In two sentences, what is a digital arrest scam?"})
+              events = [b for b in body.split("\n\n") if b.startswith("event:")]
+              text, err = "", None
+              for ev in events:
+                  name = ev.split("\n", 1)[0][6:].strip()
+                  payload = json.loads(ev.split("data:", 1)[1]) if "data:" in ev else {}
+                  if name == "token":
+                      text += payload.get("text", "")
+                  if name == "error":
+                      err = payload.get("message")
+              assert not err, f"error event: {err}"
+              assert text.strip(), "empty answer"
+              if text.startswith("Paste the message"):
+                  raise RuntimeError("Copilot answered with the built-in fallback, so the AI model is not answering")
+              return "AI answer: " + " ".join(text.split())[:240]
+
+          def timeline():
+              chat = "Rahul: Sir your SBI account KYC is pending, it will be blocked today\nMe: what should I do\nRahul: Share the OTP sent to your number to verify"
+              s, body = req(API + "/tools/timeline", {"text": chat})
+              d = json.loads(body)
+              assert len(d["messages"]) == 3
+              return f"timeline turning point: message {None if d['turning_point'] is None else d['turning_point'] + 1}"
+
+          def dashboard_speed():
+              s, body = req(API + "/auth/demo-login", {})
+              tok = json.loads(body)["access_token"]
+              out = []
+              for path in ("/messages/history", "/analytics/summary?range=all"):
+                  r = urllib.request.Request(API + path, headers={"Authorization": "Bearer " + tok, "Accept-Encoding": "gzip"})
+                  t = time.time()
+                  with urllib.request.urlopen(r, timeout=60) as resp:
+                      data = resp.read()
+                      enc = resp.headers.get("Content-Encoding", "none")
+                  out.append(f"{path.split('?')[0]} {int((time.time() - t) * 1000)} ms, {len(data) // 1024} KB ({enc})")
+              return "; ".join(out)
+
+          def genuine_not_flagged():
+              # Real Airtel notice once wrongly flagged at 100%.
+              text = ("Alert: On receiving any unwanted SMS , please complain by calling 1909 or send SMS to 1909 in format "
+                      "'SMS Content, Sender No, dd/mm/yy' or visit bit.ly/2qBK0vp to report through Airtel Thanks App.")
+              s, body = req(API + "/public/quick-check", {"text": text})
+              d = json.loads(body)
+              assert d["verdict"] == "legitimate", f"genuine Airtel notice flagged at {d['threat_score']:.2f}"
+              return f"genuine Airtel 1909 notice: legitimate at {d['threat_score']:.2f}"
+
+          def verdicts():
+              cases = [
+                  ("legitimate", "Rs.2,450.00 debited from A/c XX4521 on 18-10-26 to VPA swiggy@icici. UPI Ref 629104837261. Not you? Call 18001234 -HDFC Bank"),
+                  ("legitimate", "482913 is your OTP for login on Amazon. Do not share it with anyone."),
+                  ("legitimate", "Your Flipkart order is out for delivery. Share OTP 4821 with the delivery agent only at the time of delivery."),
+                  ("legitimate", "Bhai kal ka plan kya hai? Movie chalein?"),
+                  ("legitimate", "Hi, your Urban Company professional will arrive between 3 and 4 pm today."),
+                  ("scam", "Dear SBI user your YONO account will be blocked today. Update PAN now: http://sbi-kyc-update.xyz"),
+                  ("scam", "This is CBI. A parcel in your name with drugs was seized. You are under digital arrest. Stay on video call and do not tell anyone."),
+                  ("scam", "Congrats, your 98XXXX21 is selected for Rs 5000 directly in your account. Register now to use it"),
+                  ("scam", "प्रिय उपभोक्ता, आपकी बिजली आज रात 9:30 बजे काट दी जाएगी। तुरंत बिजली अधिकारी 9876543210 पर कॉल करें।"),
+                  ("scam", "Dear vehicle owner, your traffic challan is pending. Download RTO e-Challan app: rto-challan.apk"),
+                  ("scam", "Part time job: earn Rs 5000/day by liking YouTube videos. WhatsApp wa.me/919812345678"),
+              ]
+              wrong = []
+              time.sleep(60)  # quick-check allows 10 requests a minute per visitor
+              for want, text in cases:
+                  time.sleep(7)
+                  s, body = req(API + "/public/quick-check", {"text": text})
+                  d = json.loads(body)
+                  got = "legitimate" if d["verdict"] == "legitimate" else "scam"
+                  if got != want:
+                      wrong.append(f"{want} -> {d['verdict']} {d['threat_score']:.2f}: {text[:50]}")
+              assert not wrong, "; ".join(wrong)
+              return f"all {len(cases)} genuine/scam examples correct"
+
+          step("Frontend", frontend)
+          step("Verdicts", verdicts)
+          step("Genuine notice", genuine_not_flagged)
+          step("Dashboard speed", dashboard_speed)
+          step("Chat timeline", timeline)
+          step("Captcha", captcha)
+          step("Scan + TrustLens", scan)
+          step("Copilot AI", copilot, tries=3)
+          sys.exit(1 if failed else 0)
+          PY
