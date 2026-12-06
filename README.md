@@ -183,5 +183,5 @@ run.py            one-command local run
 | | |
 |---|---|
 | Author | **Bhavya Goyal** |
-| Team (Group 56) | Priyam Thakur (1BM23CS252), Samir Chaudhary (1BM23CS294), Sana Subodh (1BM23CS296) |
+| Team | Priyam Thakur, Samir Chaudhary, Sana Subodh |
 | Guide | Dr. Kayarvizhy N, Professor, Department of CSE, B.M.S. College of Engineering, Bengaluru |
